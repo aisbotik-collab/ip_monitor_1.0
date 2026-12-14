@@ -1,0 +1,56 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install matplotlib pyinstaller
+
+    - name: Build exe with PyInstaller
+      run: |
+        pyinstaller --noconfirm --clean --windowed `
+          --name "IPMonitor" `
+          --hidden-import matplotlib.backends.backend_tkagg `
+          --hidden-import matplotlib.backends._backend_tk `
+          --hidden-import matplotlib.pyplot `
+          --collect-data matplotlib `
+          ip_monitor.py
+
+    - name: Install Inno Setup
+      run: |
+        choco install innosetup -y --no-progress
+
+    - name: Build installer
+      run: |
+        & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+
+    - name: Upload installer artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: IPMonitor_Installer
+        path: installer_output\IPMonitor_Setup_*.exe
+
+    - name: Create Release (при теге)
+      if: startsWith(github.ref, 'refs/tags/')
+      uses: softprops/action-gh-release@v2
+      with:
+        files: installer_output\IPMonitor_Setup_*.exe
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

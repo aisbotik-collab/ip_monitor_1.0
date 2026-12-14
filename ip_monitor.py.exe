@@ -1,0 +1,488 @@
+"""
+Мониторинг нескольких IP-адресов в Windows 10
+Метрики: RTT (avg/min/max), потеря пакетов, P95, P99, джиттер
+Графический интерфейс + логирование в CSV
+"""
+import subprocess
+import re
+import time
+import csv
+import os
+import statistics
+import threading
+from collections import deque
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+
+# ============================================================
+# ЯДРО: отправка ping и разбор ответа
+# ============================================================
+
+PING_RE = re.compile(r"time[=<]\s*([\d.]+)\s*ms", re.IGNORECASE)
+
+
+def ping_once(ip: str, timeout_ms: int = 1000):
+    """
+    Отправляет 1 ICMP-пакет.
+    Возвращает RTT в мс (float) или None, если пакет потерян.
+    """
+    try:
+        result = subprocess.run(
+            ["ping", "-n", "1", "-w", str(timeout_ms), ip],
+            capture_output=True,
+            text=True,
+            encoding="cp866",           # кодировка вывода ping в русской Windows
+            errors="ignore",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if result.returncode != 0:
+            return None
+        m = PING_RE.search(result.stdout)
+        return float(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+# ============================================================
+# Статистика по одному адресу
+# ============================================================
+
+class HostStats:
+    def __init__(self, ip: str, history_size: int = 120):
+        self.ip = ip
+        self.history_size = history_size
+        self.rtts = deque(maxlen=history_size)       # успешные RTT
+        self.losses = deque(maxlen=history_size)     # True/False
+        self.total_sent = 0
+        self.total_lost = 0
+        self.consecutive_losses = 0
+        self.max_consecutive_losses = 0
+        self.lock = threading.Lock()
+
+    def add_sample(self, rtt):
+        with self.lock:
+            self.total_sent += 1
+            if rtt is None:
+                self.total_lost += 1
+                self.consecutive_losses += 1
+                self.max_consecutive_losses = max(
+                    self.max_consecutive_losses, self.consecutive_losses
+                )
+                self.losses.append(1)
+                self.rtts.append(None)
+            else:
+                self.consecutive_losses = 0
+                self.losses.append(0)
+                self.rtts.append(rtt)
+
+    def snapshot(self):
+        """Возвращает словарь с текущими метриками."""
+        with self.lock:
+            rtts = [r for r in self.rtts if r is not None]
+            window = len(self.losses)
+            loss_window = sum(self.losses) if window else 0
+            loss_pct_window = (100.0 * loss_window / window) if window else 0.0
+            loss_pct_total = (
+                100.0 * self.total_lost / self.total_sent
+                if self.total_sent else 0.0
+            )
+
+            if rtts:
+                s = sorted(rtts)
+                n = len(s)
+                avg = statistics.mean(s)
+                p95 = s[min(n - 1, max(0, int(round(n * 0.95)) - 1))]
+                p99 = s[min(n - 1, max(0, int(round(n * 0.99)) - 1))]
+                jitter = statistics.stdev(s) if n >= 2 else 0.0
+                last = rtts[-1]
+            else:
+                avg = p95 = p99 = jitter = last = None
+
+            return {
+                "ip": self.ip,
+                "last": last,
+                "avg": avg,
+                "min": min(rtts) if rtts else None,
+                "max": max(rtts) if rtts else None,
+                "p95": p95,
+                "p99": p99,
+                "jitter": jitter,
+                "loss_window_pct": loss_pct_window,
+                "loss_total_pct": loss_pct_total,
+                "consecutive_losses": self.consecutive_losses,
+                "max_consecutive_losses": self.max_consecutive_losses,
+                "sent": self.total_sent,
+                "lost": self.total_lost,
+                "history": list(self.rtts),
+            }
+
+
+# ============================================================
+# Планировщик опроса
+# ============================================================
+
+class MonitorEngine:
+    def __init__(self, hosts, interval=1.0, timeout_ms=1000):
+        self.hosts = {ip: HostStats(ip) for ip in hosts}
+        self.interval = interval
+        self.timeout_ms = timeout_ms
+        self.running = False
+        self.thread = None
+        self.start_time = None
+        self._pool = None
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        self.start_time = time.time()
+        self._pool = ThreadPoolExecutor(max_workers=len(self.hosts) * 2)
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=2)
+        if self._pool:
+            self._pool.shutdown(wait=False)
+
+    def _loop(self):
+        while self.running:
+            tick = time.time()
+            futures = {
+                ip: self._pool.submit(ping_once, ip, self.timeout_ms)
+                for ip in self.hosts
+            }
+            for ip, fut in futures.items():
+                try:
+                    rtt = fut.result(timeout=self.timeout_ms / 1000 + 2)
+                except Exception:
+                    rtt = None
+                self.hosts[ip].add_sample(rtt)
+
+            elapsed = time.time() - tick
+            sleep_for = max(0, self.interval - elapsed)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+
+# ============================================================
+# Графический интерфейс
+# ============================================================
+
+class IPMonitorApp:
+    COLORS = [
+        "#f38ba8", "#a6e3a1", "#89b4fa", "#fab387", "#cba6f7",
+        "#94e2d5", "#f9e2af", "#eba0ac", "#b4befe", "#74c7ec",
+    ]
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("📡 Мониторинг IP-адресов — RTT / Loss / P95 / Jitter")
+        self.root.geometry("1280x820")
+        self.root.configure(bg="#1e1e2e")
+
+        self.engine = None
+        self.log_file = None
+        self.log_writer = None
+        self.update_job = None
+        self.color_map = {}
+
+        self._build_ui()
+
+    # -------------------- построение интерфейса --------------------
+    def _build_ui(self):
+        # --- Верхняя панель: список адресов и управление ---
+        top = tk.Frame(self.root, bg="#1e1e2e")
+        top.pack(fill="x", padx=10, pady=8)
+
+        tk.Label(top, text="Адреса (через запятую или с новой строки):",
+                 bg="#1e1e2e", fg="#cdd6f4",
+                 font=("Segoe UI", 10, "bold")).pack(anchor="w")
+
+        entry_frame = tk.Frame(top, bg="#1e1e2e")
+        entry_frame.pack(fill="x", pady=4)
+
+        self.addr_entry = tk.Text(entry_frame, height=3, bg="#313244",
+                                  fg="#cdd6f4", insertbackground="#cdd6f4",
+                                  font=("Consolas", 10), relief="flat")
+        self.addr_entry.pack(side="left", fill="x", expand=True)
+        self.addr_entry.insert("1.0", "8.8.8.8, 1.1.1.1, ya.ru, 192.168.1.1")
+
+        ctrl = tk.Frame(entry_frame, bg="#1e1e2e")
+        ctrl.pack(side="left", padx=(10, 0))
+
+        tk.Label(ctrl, text="Интервал (с):", bg="#1e1e2e", fg="#cdd6f4"
+                 ).grid(row=0, column=0, sticky="w")
+        self.interval_var = tk.StringVar(value="1")
+        tk.Entry(ctrl, textvariable=self.interval_var, width=6,
+                 bg="#313244", fg="#cdd6f4", relief="flat"
+                 ).grid(row=0, column=1, padx=4)
+
+        tk.Label(ctrl, text="Таймаут (мс):", bg="#1e1e2e", fg="#cdd6f4"
+                 ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.timeout_var = tk.StringVar(value="1000")
+        tk.Entry(ctrl, textvariable=self.timeout_var, width=6,
+                 bg="#313244", fg="#cdd6f4", relief="flat"
+                 ).grid(row=1, column=1, padx=4, pady=(4, 0))
+
+        btn_frame = tk.Frame(entry_frame, bg="#1e1e2e")
+        btn_frame.pack(side="left", padx=(10, 0))
+
+        self.start_btn = tk.Button(
+            btn_frame, text="▶ Старт", command=self.start_monitoring,
+            bg="#a6e3a1", fg="#1e1e2e", font=("Segoe UI", 10, "bold"),
+            relief="flat", padx=12, pady=6, cursor="hand2")
+        self.start_btn.pack(pady=2)
+
+        self.stop_btn = tk.Button(
+            btn_frame, text="⏹ Стоп", command=self.stop_monitoring,
+            bg="#f38ba8", fg="#1e1e2e", font=("Segoe UI", 10, "bold"),
+            relief="flat", padx=12, pady=6, state="disabled", cursor="hand2")
+        self.stop_btn.pack(pady=2)
+
+        # --- Таблица метрик ---
+        table_frame = tk.Frame(self.root, bg="#1e1e2e")
+        table_frame.pack(fill="x", padx=10, pady=6)
+
+        columns = ("IP", "Последний RTT", "Средний", "Мин", "Макс",
+                   "P95", "P99", "Джиттер", "Потери (окно)",
+                   "Потери (всего)", "Серия потерь")
+        self.tree = ttk.Treeview(table_frame, columns=columns,
+                                 show="headings", height=6)
+        widths = [140, 110, 90, 70, 70, 80, 80, 90, 120, 120, 110]
+        for col, w in zip(columns, widths):
+            self.tree.heading(col, text=col)
+            self.tree.column(col, width=w, anchor="center")
+        self.tree.pack(fill="x")
+
+        # --- Графики ---
+        graph_frame = tk.Frame(self.root, bg="#1e1e2e")
+        graph_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        self.fig = Figure(figsize=(12, 5), dpi=90, facecolor="#1e1e2e")
+        self.ax_rtt = self.fig.add_subplot(211)
+        self.ax_loss = self.fig.add_subplot(212)
+
+        for ax, title, ylabel in [
+            (self.ax_rtt, "RTT по времени (мс)", "мс"),
+            (self.ax_loss, "Потери пакетов в окне (%)", "%"),
+        ]:
+            ax.set_facecolor("#181825")
+            ax.set_title(title, color="#cdd6f4", fontsize=11)
+            ax.tick_params(colors="#cdd6f4", labelsize=8)
+            for sp in ax.spines.values():
+                sp.set_color("#45475a")
+            ax.grid(True, alpha=0.2, color="#45475a")
+            ax.set_ylabel(ylabel, color="#cdd6f4", fontsize=9)
+
+        self.canvas = FigureCanvasTkAgg(self.fig, master=graph_frame)
+        self.canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        # --- Статус-бар ---
+        self.status_var = tk.StringVar(value="Готов к запуску")
+        tk.Label(self.root, textvariable=self.status_var, bg="#181825",
+                 fg="#a6e3a1", anchor="w", font=("Consolas", 9)
+                 ).pack(fill="x", side="bottom")
+
+    # -------------------- парсинг адресов --------------------
+    def _parse_hosts(self):
+        raw = self.addr_entry.get("1.0", "end")
+        hosts = []
+        for token in re.split(r"[\s,;]+", raw):
+            token = token.strip()
+            if token and token not in hosts:
+                hosts.append(token)
+        return hosts
+
+    # -------------------- управление --------------------
+    def start_monitoring(self):
+        if self.engine and self.engine.running:
+            return
+
+        hosts = self._parse_hosts()
+        if not hosts:
+            messagebox.showwarning("Нет адресов",
+                                   "Введите хотя бы один IP или домен.")
+            return
+
+        try:
+            interval = max(0.2, float(self.interval_var.get()))
+            timeout = max(100, int(self.timeout_var.get()))
+        except ValueError:
+            messagebox.showerror("Ошибка", "Интервал и таймаут должны быть числами.")
+            return
+
+        # Назначаем цвета
+        self.color_map = {}
+        for i, ip in enumerate(hosts):
+            self.color_map[ip] = self.COLORS[i % len(self.COLORS)]
+
+        # Логирование в CSV
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.log_path = os.path.abspath(f"ping_log_{ts}.csv")
+        self.log_file = open(self.log_path, "w", newline="", encoding="utf-8")
+        self.log_writer = csv.writer(self.log_file)
+        self.log_writer.writerow([
+            "timestamp", "ip", "rtt_ms", "loss",
+            "avg_ms", "min_ms", "max_ms", "p95_ms", "p99_ms", "jitter_ms",
+        ])
+
+        self.engine = MonitorEngine(hosts, interval=interval, timeout_ms=timeout)
+        self.engine.start()
+
+        self.start_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.status_var.set(
+            f"Мониторинг запущен: {len(hosts)} адрес(ов), интервал {interval}s, "
+            f"лог: {self.log_path}"
+        )
+        self._update_ui()
+
+    def stop_monitoring(self):
+        if self.engine:
+            self.engine.stop()
+        if self.log_file:
+            self.log_file.close()
+            self.log_file = None
+        if self.update_job:
+            self.root.after_cancel(self.update_job)
+            self.update_job = None
+
+        self.start_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+        self.status_var.set("Мониторинг остановлен")
+
+    # -------------------- периодическое обновление UI --------------------
+    def _update_ui(self):
+        if not self.engine or not self.engine.running:
+            return
+
+        # --- Таблица ---
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+
+        snapshots = []
+        for ip, stats in self.engine.hosts.items():
+            snap = stats.snapshot()
+            snapshots.append(snap)
+
+            def fmt(v, suffix=""):
+                return f"{v:.1f}{suffix}" if v is not None else "—"
+
+            self.tree.insert("", "end", values=(
+                ip,
+                fmt(snap["last"], " мс"),
+                fmt(snap["avg"], " мс"),
+                fmt(snap["min"], " мс"),
+                fmt(snap["max"], " мс"),
+                fmt(snap["p95"], " мс"),
+                fmt(snap["p99"], " мс"),
+                fmt(snap["jitter"], " мс"),
+                f"{snap['loss_window_pct']:.1f} %",
+                f"{snap['loss_total_pct']:.1f} %",
+                snap["consecutive_losses"],
+            ))
+
+            # Логирование в CSV
+            if self.log_writer:
+                self.log_writer.writerow([
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    ip,
+                    "" if snap["last"] is None else f"{snap['last']:.2f}",
+                    1 if snap["last"] is None else 0,
+                    "" if snap["avg"] is None else f"{snap['avg']:.2f}",
+                    "" if snap["min"] is None else f"{snap['min']:.2f}",
+                    "" if snap["max"] is None else f"{snap['max']:.2f}",
+                    "" if snap["p95"] is None else f"{snap['p95']:.2f}",
+                    "" if snap["p99"] is None else f"{snap['p99']:.2f}",
+                    "" if snap["jitter"] is None else f"{snap['jitter']:.2f}",
+                ])
+        if self.log_file:
+            self.log_file.flush()
+
+        # --- Графики ---
+        self.ax_rtt.clear()
+        self.ax_loss.clear()
+        for ax, title, ylabel in [
+            (self.ax_rtt, "RTT по времени (мс)", "мс"),
+            (self.ax_loss, "Потери пакетов в окне (%)", "%"),
+        ]:
+            ax.set_facecolor("#181825")
+            ax.set_title(title, color="#cdd6f4", fontsize=11)
+            ax.tick_params(colors="#cdd6f4", labelsize=8)
+            for sp in ax.spines.values():
+                sp.set_color("#45475a")
+            ax.grid(True, alpha=0.2, color="#45475a")
+            ax.set_ylabel(ylabel, color="#cdd6f4", fontsize=9)
+
+        for snap in snapshots:
+            color = self.color_map.get(snap["ip"], "#cdd6f4")
+            hist = snap["history"]
+            xs, ys = [], []
+            for i, v in enumerate(hist):
+                if v is not None:
+                    xs.append(i)
+                    ys.append(v)
+            if xs:
+                self.ax_rtt.plot(xs, ys, color=color, label=snap["ip"],
+                                 linewidth=1.5)
+
+            # Линия потерь (скользящее окно): 0 или 100 в зависимости от потери
+            # Поскольку history хранит RTT (None при потере), пересчитаем из него
+            loss_xs, loss_ys = [], []
+            for i, v in enumerate(hist):
+                loss_xs.append(i)
+                loss_ys.append(100 if v is None else 0)
+            if loss_xs:
+                self.ax_loss.plot(loss_xs, loss_ys, color=color,
+                                  label=snap["ip"], linewidth=1.2, alpha=0.8)
+
+        if snapshots:
+            self.ax_rtt.legend(loc="upper right", fontsize=8,
+                               facecolor="#181825", edgecolor="#45475a",
+                               labelcolor="#cdd6f4", ncol=3)
+            self.ax_loss.legend(loc="upper right", fontsize=8,
+                                facecolor="#181825", edgecolor="#45475a",
+                                labelcolor="#cdd6f4", ncol=3)
+            self.ax_loss.set_ylim(-5, 105)
+
+        self.canvas.draw_idle()
+
+        # --- Статус ---
+        elapsed = time.time() - self.engine.start_time
+        h, rem = divmod(int(elapsed), 3600)
+        m, s = divmod(rem, 60)
+        self.status_var.set(
+            f"Работает: {h}:{m:02d}:{s:02d} | Адресов: {len(snapshots)} | "
+            f"Лог: {self.log_path}"
+        )
+
+        # Планируем следующее обновление через 500 мс
+        self.update_job = self.root.after(500, self._update_ui)
+
+    def on_close(self):
+        self.stop_monitoring()
+        self.root.destroy()
+
+
+# ============================================================
+# Точка входа
+# ============================================================
+
+def main():
+    root = tk.Tk()
+    app = IPMonitorApp(root)
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
